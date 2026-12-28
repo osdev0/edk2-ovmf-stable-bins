@@ -1854,6 +1854,73 @@ index dd42cf005..a5314821c 100644
  INF  MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassStorageDxe.inf
  
  INF  OvmfPkg/QemuVideoDxe/QemuVideoDxe.inf
+diff --git a/OvmfPkg/PlatformPei/AmdSev.c b/OvmfPkg/PlatformPei/AmdSev.c
+index 937663f80..077ec6298 100644
+--- a/OvmfPkg/PlatformPei/AmdSev.c
++++ b/OvmfPkg/PlatformPei/AmdSev.c
+@@ -48,6 +48,7 @@ AmdSevSnpGetApicIds (
+   UINT64                    VmgExitStatus;
+   UINT64                    PageCount;
+   BOOLEAN                   PageCountValid;
++  VOID                      *SharedIds;
+   VOID                      *ApicIds;
+   RETURN_STATUS             Status;
+   UINT64                    GuidData;
+@@ -76,32 +77,49 @@ AmdSevSnpGetApicIds (
+   }
+ 
+   //
+-  // Allocate the memory for the APIC IDs
++  // Allocate the memory for the APIC IDs, and as much to share with the
++  // hypervisor, which puts them there.
+   //
+-  ApicIds = AllocateReservedPages ((UINTN)PageCount);
++  ApicIds = AllocatePages ((UINTN)PageCount);
+   ASSERT (ApicIds != NULL);
++  SharedIds = AllocatePages ((UINTN)PageCount);
++  ASSERT (SharedIds != NULL);
+ 
+   Status = MemEncryptSevClearPageEncMask (
+              0,
+-             (UINTN)ApicIds,
++             (UINTN)SharedIds,
+              (UINTN)PageCount
+              );
+   ASSERT_RETURN_ERROR (Status);
+ 
+-  ZeroMem (ApicIds, EFI_PAGES_TO_SIZE ((UINTN)PageCount));
++  ZeroMem (SharedIds, EFI_PAGES_TO_SIZE ((UINTN)PageCount));
+ 
+   PageCountValid = FALSE;
+ 
+   CcExitVmgInit (Ghcb, &InterruptState);
+   Ghcb->SaveArea.Rax = PageCount;
+   CcExitVmgSetOffsetValid (Ghcb, GhcbRax);
+-  VmgExitStatus = CcExitVmgExit (Ghcb, SVM_EXIT_GET_APIC_IDS, (UINTN)ApicIds, 0);
++  VmgExitStatus = CcExitVmgExit (Ghcb, SVM_EXIT_GET_APIC_IDS, (UINTN)SharedIds, 0);
+   if (CcExitVmgIsOffsetValid (Ghcb, GhcbRax) && (Ghcb->SaveArea.Rax == PageCount)) {
+     PageCountValid = TRUE;
+   }
+ 
+   CcExitVmgDone (Ghcb, InterruptState);
+ 
++  //
++  // Keep the APIC IDs in private memory, and take back the pages that the
++  // hypervisor put them in: of what is shared by then, the page tables that DXE
++  // starts with map nothing as such but the GHCBs at PcdGhcbBase.
++  //
++  CopyMem (ApicIds, SharedIds, EFI_PAGES_TO_SIZE ((UINTN)PageCount));
++  Status = MemEncryptSevSetPageEncMask (
++             0,
++             (UINTN)SharedIds,
++             (UINTN)PageCount
++             );
++  ASSERT_RETURN_ERROR (Status);
++  FreePages (SharedIds, (UINTN)PageCount);
++
+   ASSERT (VmgExitStatus == 0);
+   ASSERT (PageCountValid);
+   if ((VmgExitStatus != 0) || !PageCountValid) {
 diff --git a/OvmfPkg/QemuRamfbDxe/AArch64/ShareFramebuffer.c b/OvmfPkg/QemuRamfbDxe/AArch64/ShareFramebuffer.c
 new file mode 100644
 index 000000000..d52831eb1
