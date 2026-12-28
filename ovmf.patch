@@ -3393,6 +3393,25 @@ index 8150eb7df..5fba2f615 100644
  
      mov     rax, dr7
      push    rax
+diff --git a/UefiCpuPkg/Library/MpInitLib/AmdSev.c b/UefiCpuPkg/Library/MpInitLib/AmdSev.c
+index 8ffb1b546..25c286310 100644
+--- a/UefiCpuPkg/Library/MpInitLib/AmdSev.c
++++ b/UefiCpuPkg/Library/MpInitLib/AmdSev.c
+@@ -159,9 +159,13 @@ AllocateSevEsAPMemory (
+   IN OUT CPU_MP_DATA  *CpuMpData
+   )
+ {
++  //
++  // An SEV-SNP guest has none. The hypervisor does not take one from it, and SNP
++  // AP Creation needs none (GHCB specification, 56421 rev. 2.04, section 4.3.2.1).
++  //
+   if (CpuMpData->SevEsAPBuffer == (UINTN)-1) {
+     CpuMpData->SevEsAPBuffer =
+-      CpuMpData->SevEsIsEnabled ? GetSevEsAPMemory () : 0;
++      CpuMpData->UseSevEsAPMethod ? GetSevEsAPMemory () : 0;
+   }
+ }
+ 
 diff --git a/UefiCpuPkg/Library/MpInitLib/X64/AmdSev.c b/UefiCpuPkg/Library/MpInitLib/X64/AmdSev.c
 index 56cd7a113..f4ce2b911 100644
 --- a/UefiCpuPkg/Library/MpInitLib/X64/AmdSev.c
