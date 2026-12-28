@@ -3183,6 +3183,261 @@ index 89fba2fd1..78e140002 100644
    MapAttribute.Bits.Present   = 1;
    MapAttribute.Bits.ReadWrite = 1;
    MapMask.Uint64              = MAX_UINT64;
+diff --git a/OvmfPkg/TdxDxe/TdxAcpiTable.c b/OvmfPkg/TdxDxe/TdxAcpiTable.c
+index 4f62d7d72..7ae344207 100644
+--- a/OvmfPkg/TdxDxe/TdxAcpiTable.c
++++ b/OvmfPkg/TdxDxe/TdxAcpiTable.c
+@@ -165,6 +165,83 @@ RelocateMailbox (
+   return Address;
+ }
+ 
++/**
++  Make the MADT for the OS from one that the host provides.
++
++  An OS writes to the mailbox that the multiprocessor wakeup structure names, in
++  private memory (ACPI 6.6, section 5.2.12.19). So this leaves out all that the
++  host's MADT has, and adds the firmware's own. If the length of a structure
++  cannot be right, it leaves out that structure and all behind it, as nothing
++  tells where the next one starts.
++
++  @param[in]  HostMadt        The host's MADT
++  @param[in]  MailboxAddress  Address of the relocated mailbox
++  @param[in]  ResetVector     Address of the reset vector
++
++  @return  The new MADT, which the caller frees with FreePool(), or NULL if there
++           is not enough memory or the host's MADT is too short to be one
++**/
++STATIC
++EFI_ACPI_6_6_MULTIPLE_APIC_DESCRIPTION_TABLE_HEADER *
++CreateMadt (
++  IN CONST EFI_ACPI_SDT_HEADER  *HostMadt,
++  IN EFI_PHYSICAL_ADDRESS       MailboxAddress,
++  IN EFI_PHYSICAL_ADDRESS       ResetVector
++  )
++{
++  EFI_ACPI_6_6_MULTIPLE_APIC_DESCRIPTION_TABLE_HEADER  *Madt;
++  EFI_ACPI_6_6_MULTIPROCESSOR_WAKEUP_STRUCTURE         *MadtMpWk;
++  CONST UINT8                                          *Structure;
++  UINTN                                                Remaining;
++
++  if (HostMadt->Length < sizeof (*Madt)) {
++    DEBUG ((DEBUG_ERROR, "%a: the host's MADT has only 0x%x bytes\n", __func__, HostMadt->Length));
++    return NULL;
++  }
++
++  Madt = AllocatePool ((UINTN)HostMadt->Length + sizeof (*MadtMpWk));
++  if (Madt == NULL) {
++    DEBUG ((DEBUG_ERROR, "%a: OUT_OF_SOURCES error.\n", __func__));
++    return NULL;
++  }
++
++  CopyMem (Madt, HostMadt, sizeof (*Madt));
++  Madt->Header.Length = sizeof (*Madt);
++
++  //
++  // Each structure starts with a byte for its type and one for its length.
++  //
++  Structure = (CONST UINT8 *)HostMadt + sizeof (*Madt);
++  Remaining = HostMadt->Length - sizeof (*Madt);
++  while (Remaining > 0) {
++    if ((Remaining < 2) || (Structure[1] < 2) || (Structure[1] > Remaining)) {
++      DEBUG ((DEBUG_ERROR, "%a: the last 0x%lx bytes of the host's MADT are invalid\n", __func__, (UINT64)Remaining));
++      break;
++    }
++
++    if (Structure[0] == EFI_ACPI_6_6_MULTIPROCESSOR_WAKEUP) {
++      DEBUG ((DEBUG_WARN, "%a: left out a wakeup structure of the host's\n", __func__));
++    } else {
++      CopyMem ((UINT8 *)Madt + Madt->Header.Length, Structure, Structure[1]);
++      Madt->Header.Length += Structure[1];
++    }
++
++    Remaining -= Structure[1];
++    Structure += Structure[1];
++  }
++
++  MadtMpWk                 = (EFI_ACPI_6_6_MULTIPROCESSOR_WAKEUP_STRUCTURE *)((UINT8 *)Madt + Madt->Header.Length);
++  MadtMpWk->Type           = EFI_ACPI_6_6_MULTIPROCESSOR_WAKEUP;
++  MadtMpWk->Length         = sizeof (*MadtMpWk);
++  MadtMpWk->MailBoxVersion = 1;
++  MadtMpWk->Reserved       = 0;
++  MadtMpWk->MailBoxAddress = MailboxAddress;
++  MadtMpWk->ResetVector    = ResetVector;
++  Madt->Header.Length     += sizeof (*MadtMpWk);
++
++  return Madt;
++}
++
+ /**
+   Alter the MADT when ACPI Table from QEMU is available.
+ 
+@@ -186,16 +263,12 @@ AlterAcpiTable (
+   EFI_ACPI_TABLE_VERSION                               Version;
+   UINTN                                                OriginalTableKey;
+   UINTN                                                NewTableKey;
+-  UINT8                                                *NewMadtTable;
+-  UINTN                                                NewMadtTableLength;
+   EFI_PHYSICAL_ADDRESS                                 RelocateMailboxAddress;
+   EFI_PHYSICAL_ADDRESS                                 RelocateResetVector;
+-  EFI_ACPI_6_6_MULTIPROCESSOR_WAKEUP_STRUCTURE         *MadtMpWk;
+-  EFI_ACPI_1_0_MULTIPLE_APIC_DESCRIPTION_TABLE_HEADER  *MadtHeader;
++  EFI_ACPI_6_6_MULTIPLE_APIC_DESCRIPTION_TABLE_HEADER  *NewMadtTable;
+ 
+   Index        = 0;
+   NewMadtTable = NULL;
+-  MadtHeader   = NULL;
+ 
+   Status = gBS->LocateProtocol (&gEfiAcpiSdtProtocolGuid, NULL, (void **)&AcpiSdtProtocol);
+   if (EFI_ERROR (Status)) {
+@@ -203,60 +276,45 @@ AlterAcpiTable (
+     return;
+   }
+ 
++  Status = gBS->LocateProtocol (&gEfiAcpiTableProtocolGuid, NULL, (void **)&AcpiTableProtocol);
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_ERROR, "Unable to locate ACPI Table protocol.\n"));
++    return;
++  }
++
+   RelocateMailboxAddress = RelocateMailbox (&RelocateResetVector);
+   if (RelocateMailboxAddress == 0) {
+     ASSERT (FALSE);
+     DEBUG ((DEBUG_ERROR, "Failed to relocate Td mailbox\n"));
+-    return;
+   }
+ 
+-  do {
+-    Status = AcpiSdtProtocol->GetAcpiTable (Index, &Table, &Version, &OriginalTableKey);
+-
+-    if (!EFI_ERROR (Status) && (Table->Signature == EFI_ACPI_1_0_APIC_SIGNATURE)) {
+-      Status = gBS->LocateProtocol (&gEfiAcpiTableProtocolGuid, NULL, (void **)&AcpiTableProtocol);
+-      if (EFI_ERROR (Status)) {
+-        DEBUG ((DEBUG_ERROR, "Unable to locate ACPI Table protocol.\n"));
+-        break;
+-      }
+-
+-      NewMadtTableLength = Table->Length + sizeof (EFI_ACPI_6_6_MULTIPROCESSOR_WAKEUP_STRUCTURE);
+-      NewMadtTable       = AllocatePool (NewMadtTableLength);
+-      if (NewMadtTable == NULL) {
+-        DEBUG ((DEBUG_ERROR, "%a: OUT_OF_SOURCES error.\n", __func__));
+-        break;
+-      }
+-
+-      CopyMem (NewMadtTable, (UINT8 *)Table, Table->Length);
+-      MadtHeader                = (EFI_ACPI_1_0_MULTIPLE_APIC_DESCRIPTION_TABLE_HEADER *)NewMadtTable;
+-      MadtHeader->Header.Length = (UINT32)NewMadtTableLength;
+-
+-      MadtMpWk                 = (EFI_ACPI_6_6_MULTIPROCESSOR_WAKEUP_STRUCTURE *)(NewMadtTable + Table->Length);
+-      MadtMpWk->Type           = EFI_ACPI_6_4_MULTIPROCESSOR_WAKEUP;
+-      MadtMpWk->Length         = sizeof (EFI_ACPI_6_6_MULTIPROCESSOR_WAKEUP_STRUCTURE);
+-      MadtMpWk->MailBoxVersion = 1;
+-      MadtMpWk->Reserved       = 0;
+-      MadtMpWk->MailBoxAddress = RelocateMailboxAddress;
+-      MadtMpWk->ResetVector    = RelocateResetVector;
+-
+-      Status = AcpiTableProtocol->InstallAcpiTable (AcpiTableProtocol, NewMadtTable, NewMadtTableLength, &NewTableKey);
+-      if (EFI_ERROR (Status)) {
+-        DEBUG ((DEBUG_ERROR, "Failed to install new MADT table. %r\n", Status));
+-        break;
+-      }
+-
+-      Status = AcpiTableProtocol->UninstallAcpiTable (AcpiTableProtocol, OriginalTableKey);
+-      if (EFI_ERROR (Status)) {
+-        DEBUG ((DEBUG_ERROR, "Uninstall old MADT table error.\n"));
+-      }
++  //
++  // No MADT of the host's may stay, whatever fails here. There should be one, but
++  // the host can provide more, and the OS may go by any of them.
++  //
++  while (!EFI_ERROR (AcpiSdtProtocol->GetAcpiTable (Index, &Table, &Version, &OriginalTableKey))) {
++    if (Table->Signature != EFI_ACPI_6_6_MULTIPLE_APIC_DESCRIPTION_TABLE_SIGNATURE) {
++      Index++;
++      continue;
++    }
+ 
+-      break;
++    if ((NewMadtTable == NULL) && (RelocateMailboxAddress != 0)) {
++      NewMadtTable = CreateMadt (Table, RelocateMailboxAddress, RelocateResetVector);
+     }
+ 
+-    Index++;
+-  } while (!EFI_ERROR (Status));
++    Status = AcpiTableProtocol->UninstallAcpiTable (AcpiTableProtocol, OriginalTableKey);
++    if (EFI_ERROR (Status)) {
++      DEBUG ((DEBUG_ERROR, "Uninstall old MADT table error.\n"));
++      Index++;
++    }
++  }
+ 
+   if (NewMadtTable != NULL) {
++    Status = AcpiTableProtocol->InstallAcpiTable (AcpiTableProtocol, NewMadtTable, NewMadtTable->Header.Length, &NewTableKey);
++    if (EFI_ERROR (Status)) {
++      DEBUG ((DEBUG_ERROR, "Failed to install new MADT table. %r\n", Status));
++    }
++
+     FreePool (NewMadtTable);
+   }
+ }
+diff --git a/OvmfPkg/TdxDxe/TdxDxe.c b/OvmfPkg/TdxDxe/TdxDxe.c
+index e9f1e968c..c8e68c4c8 100644
+--- a/OvmfPkg/TdxDxe/TdxDxe.c
++++ b/OvmfPkg/TdxDxe/TdxDxe.c
+@@ -316,8 +316,7 @@ TdxDxeEntryPoint (
+   EFI_HOB_GUID_TYPE            *GuidHob;
+   UINT32                       CpuMaxLogicalProcessorNumber;
+   TD_RETURN_DATA               TdReturnData;
+-  EFI_EVENT                    QemuAcpiTableEvent;
+-  void                         *Registration;
++  EFI_EVENT                    EndOfDxeEvent;
+ 
+   GuidHob = GetFirstGuidHob (&gUefiOvmfPkgPlatformInfoGuid);
+ 
+@@ -400,23 +399,19 @@ TdxDxeEntryPoint (
+   }
+ 
+   //
+-  // Register for protocol notifications to call the AlterAcpiTable(),
+-  // the protocol will be installed in AcpiPlatformDxe when the ACPI
+-  // table provided by Qemu is ready.
++  // Call AlterAcpiTable() at the end of DXE, when all ACPI tables of the host's
++  // are installed. gQemuAcpiTableNotifyProtocolGuid would not do, as the host
++  // can have tables installed without it, such as by HOBs.
+   //
+-  Status = gBS->CreateEvent (
++  Status = gBS->CreateEventEx (
+                   EVT_NOTIFY_SIGNAL,
+                   TPL_CALLBACK,
+                   AlterAcpiTable,
+                   NULL,
+-                  &QemuAcpiTableEvent
+-                  );
+-
+-  Status = gBS->RegisterProtocolNotify (
+-                  &gQemuAcpiTableNotifyProtocolGuid,
+-                  QemuAcpiTableEvent,
+-                  &Registration
++                  &gEfiEndOfDxeEventGroupGuid,
++                  &EndOfDxeEvent
+                   );
++  ASSERT_EFI_ERROR (Status);
+ 
+   #define INIT_PCDSET(NAME, RES)  do {\
+   PcdStatus = PcdSet64S (NAME##Base, (RES)->PhysicalStart); \
+diff --git a/OvmfPkg/TdxDxe/TdxDxe.inf b/OvmfPkg/TdxDxe/TdxDxe.inf
+index 9af67952c..79bbf2bfa 100644
+--- a/OvmfPkg/TdxDxe/TdxDxe.inf
++++ b/OvmfPkg/TdxDxe/TdxDxe.inf
+@@ -45,9 +45,9 @@
+ 
+ [Guids]
+   gUefiOvmfPkgPlatformInfoGuid                      ## CONSUMES
++  gEfiEndOfDxeEventGroupGuid                        ## CONSUMES   ## Event
+ 
+ [Protocols]
+-  gQemuAcpiTableNotifyProtocolGuid                 ## CONSUMES
+   gEfiAcpiSdtProtocolGuid                          ## CONSUMES
+   gEfiAcpiTableProtocolGuid                        ## CONSUMES
+   gEfiMpInitLibMpDepProtocolGuid
 diff --git a/UefiCpuPkg/CpuDxe/CpuPageTable.c b/UefiCpuPkg/CpuDxe/CpuPageTable.c
 index 4171c247b..51a88099d 100644
 --- a/UefiCpuPkg/CpuDxe/CpuPageTable.c
