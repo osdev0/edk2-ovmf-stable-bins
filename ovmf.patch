@@ -3737,7 +3737,7 @@ index 9af67952c..79bbf2bfa 100644
    gEfiAcpiTableProtocolGuid                        ## CONSUMES
    gEfiMpInitLibMpDepProtocolGuid
 diff --git a/OvmfPkg/TdxDxe/X64/ApRunLoop.nasm b/OvmfPkg/TdxDxe/X64/ApRunLoop.nasm
-index 62474fde3..b48cd2470 100644
+index 62474fde3..d099eb62c 100644
 --- a/OvmfPkg/TdxDxe/X64/ApRunLoop.nasm
 +++ b/OvmfPkg/TdxDxe/X64/ApRunLoop.nasm
 @@ -16,15 +16,8 @@
@@ -3777,7 +3777,20 @@ index 62474fde3..b48cd2470 100644
  
  MailBoxLoop:
      ; Spin until command set
-@@ -121,33 +119,33 @@ MailBoxTest:
+@@ -112,42 +110,43 @@ MailBoxProcessCommand:
+ MailBoxWakeUp:
+     mov        rax, [rbx + WakeupVectorOffset]
+     ; OS sends a wakeup command for a given APIC ID, firmware is supposed to reset
+-    ; the command field back to zero as acknowledgement.
+-    mov        qword [rbx + CommandOffset], 0
++    ; the command field back to zero as acknowledgement. The OS section's other
++    ; fields are only for the OS to write (ACPI 6.6, section 5.2.12.19).
++    mov        word [rbx + CommandOffset], 0
+     jmp        rax
+ MailBoxTest:
+-    mov        qword [rbx + CommandOffset], 0
++    mov        word [rbx + CommandOffset], 0
+     jmp        MailBoxLoop
  Panic:
      ud2
  
@@ -3832,7 +3845,7 @@ index 62474fde3..b48cd2470 100644
      mov     eax, dword 0x18
  ;     ; reload DS/ES/SS to make sure they are correct referred to current GDT
      mov     ds, ax
-@@ -157,27 +155,9 @@ Compatible:
+@@ -157,27 +156,9 @@ Compatible:
      mov     fs, ax
      mov     gs, ax
  
@@ -3862,7 +3875,7 @@ index 62474fde3..b48cd2470 100644
      mov     cr4, eax
  
  %if PG_5_LEVEL
-@@ -209,15 +189,46 @@ EnablePaging:
+@@ -209,15 +190,46 @@ EnablePaging:
      bts     eax, 31                     ; set PG
      mov     cr0, eax                    ; enable paging
      ; return to LongMode
