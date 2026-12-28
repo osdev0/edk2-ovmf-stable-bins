@@ -660,7 +660,7 @@ index 70ab2ffb2..c55eb6c06 100644
    Returns a boolean to indicate whether DebugVirtualization is enabled.
  
 diff --git a/OvmfPkg/Include/WorkArea.h b/OvmfPkg/Include/WorkArea.h
-index a36c206fb..5b2c75ad2 100644
+index a36c206fb..50a55b70c 100644
 --- a/OvmfPkg/Include/WorkArea.h
 +++ b/OvmfPkg/Include/WorkArea.h
 @@ -65,6 +65,12 @@ typedef struct _SEC_SEV_ES_WORK_AREA {
@@ -676,6 +676,26 @@ index a36c206fb..5b2c75ad2 100644
    // Used by SEC to generate Page State Change requests. This should be
    // sized less than an equal to the GHCB shared buffer area to allow a
    // single call to the hypervisor.
+@@ -97,11 +103,6 @@ typedef struct _TDX_MEASUREMENTS_DATA {
+   UINT8     CfvImgHashValue[SHA384_DIGEST_SIZE];
+ } TDX_MEASUREMENTS_DATA;
+ 
+-#define MAILBOX_GDT_SIZE  (sizeof(IA32_SEGMENT_DESCRIPTOR) * 5)
+-typedef struct _MAILBOX_GDT {
+-  IA32_DESCRIPTOR    Gdtr;
+-  UINT8              Data[MAILBOX_GDT_SIZE];
+-} MAILBOX_GDT;
+ //
+ // The TDX work area definition
+ //
+@@ -115,7 +116,6 @@ typedef struct _SEC_TDX_WORK_AREA {
+ typedef struct _TDX_WORK_AREA {
+   CONFIDENTIAL_COMPUTING_WORK_AREA_HEADER    Header;
+   SEC_TDX_WORK_AREA                          SecTdxWorkArea;
+-  MAILBOX_GDT                                MailboxGdt;
+ } TDX_WORK_AREA;
+ 
+ //
 diff --git a/OvmfPkg/IntelTdx/IntelTdxX64.dsc b/OvmfPkg/IntelTdx/IntelTdxX64.dsc
 index bee2b0de8..166b86b34 100644
 --- a/OvmfPkg/IntelTdx/IntelTdxX64.dsc
@@ -3184,10 +3204,62 @@ index 89fba2fd1..78e140002 100644
    MapAttribute.Bits.ReadWrite = 1;
    MapMask.Uint64              = MAX_UINT64;
 diff --git a/OvmfPkg/TdxDxe/TdxAcpiTable.c b/OvmfPkg/TdxDxe/TdxAcpiTable.c
-index 4f62d7d72..7ae344207 100644
+index 4f62d7d72..753dd5779 100644
 --- a/OvmfPkg/TdxDxe/TdxAcpiTable.c
 +++ b/OvmfPkg/TdxDxe/TdxAcpiTable.c
-@@ -165,6 +165,83 @@ RelocateMailbox (
+@@ -28,43 +28,6 @@
+ #include <Uefi.h>
+ #include <TdxAcpiTable.h>
+ 
+-IA32_SEGMENT_DESCRIPTOR  mGdtEntries[] = {
+-  {
+-    { 0,      0, 0, 0,   0, 0, 0, 0,   0, 0, 0, 0, 0 }
+-  },                                                            /* 0x0:  reserve */
+-  {
+-    { 0xFFFF, 0, 0, 0xB, 1, 0, 1, 0xF, 0, 0, 1, 1, 0 }
+-  },                                                            /* 0x8:  compatibility mode */
+-  {
+-    { 0xFFFF, 0, 0, 0xB, 1, 0, 1, 0xF, 0, 1, 0, 1, 0 }
+-  },                                                            /* 0x10: for long mode */
+-  {
+-    { 0xFFFF, 0, 0, 0x3, 1, 0, 1, 0xF, 0, 0, 1, 1, 0 }
+-  },                                                            /* 0x18: data */
+-  {
+-    { 0,      0, 0, 0,   0, 0, 0, 0,   0, 0, 0, 0, 0 }
+-  },                                                            /* 0x20: reserve */
+-};
+-
+-/**
+-  At the beginning of ResetVector in OS, the GDT needs to be reloaded.
+-**/
+-VOID
+-SetMailboxResetVectorGDT (
+-  VOID
+-  )
+-{
+-  TDX_WORK_AREA  *TdxWorkArea;
+-
+-  TdxWorkArea = (TDX_WORK_AREA *)(UINTN)FixedPcdGet32 (PcdOvmfWorkAreaBase);
+-  ASSERT (TdxWorkArea != NULL);
+-  ZeroMem ((VOID *)TdxWorkArea->MailboxGdt.Data, sizeof (TdxWorkArea->MailboxGdt.Data));
+-
+-  CopyMem ((VOID *)TdxWorkArea->MailboxGdt.Data, (VOID *)mGdtEntries, sizeof (mGdtEntries));
+-  TdxWorkArea->MailboxGdt.Gdtr.Base  = (UINTN)TdxWorkArea->MailboxGdt.Data;
+-  TdxWorkArea->MailboxGdt.Gdtr.Limit = sizeof (mGdtEntries) - 1;
+-}
+-
+ /**
+   At the beginning of system boot, a 4K-aligned, 4K-size memory (Td mailbox) is
+   pre-allocated by host VMM. BSP & APs do the page accept together in that memory
+@@ -131,7 +94,6 @@ RelocateMailbox (
+     ApLoopFunc
+     ));
+ 
+-  SetMailboxResetVectorGDT ();
+   //
+   // Initialize mailbox
+   //
+@@ -165,6 +127,83 @@ RelocateMailbox (
    return Address;
  }
  
@@ -3271,7 +3343,7 @@ index 4f62d7d72..7ae344207 100644
  /**
    Alter the MADT when ACPI Table from QEMU is available.
  
-@@ -186,16 +263,12 @@ AlterAcpiTable (
+@@ -186,16 +225,12 @@ AlterAcpiTable (
    EFI_ACPI_TABLE_VERSION                               Version;
    UINTN                                                OriginalTableKey;
    UINTN                                                NewTableKey;
@@ -3289,7 +3361,7 @@ index 4f62d7d72..7ae344207 100644
  
    Status = gBS->LocateProtocol (&gEfiAcpiSdtProtocolGuid, NULL, (void **)&AcpiSdtProtocol);
    if (EFI_ERROR (Status)) {
-@@ -203,60 +276,45 @@ AlterAcpiTable (
+@@ -203,60 +238,45 @@ AlterAcpiTable (
      return;
    }
  
@@ -3438,6 +3510,180 @@ index 9af67952c..79bbf2bfa 100644
    gEfiAcpiSdtProtocolGuid                          ## CONSUMES
    gEfiAcpiTableProtocolGuid                        ## CONSUMES
    gEfiMpInitLibMpDepProtocolGuid
+diff --git a/OvmfPkg/TdxDxe/X64/ApRunLoop.nasm b/OvmfPkg/TdxDxe/X64/ApRunLoop.nasm
+index 62474fde3..b48cd2470 100644
+--- a/OvmfPkg/TdxDxe/X64/ApRunLoop.nasm
++++ b/OvmfPkg/TdxDxe/X64/ApRunLoop.nasm
+@@ -16,15 +16,8 @@
+ 
+ DEFAULT REL
+ 
+-SECTION .bss
+-global STACK_BASE
+-STACK_BASE:
+- resb 1024
+-STACK_TOP:
+-
+ SECTION .text
+ 
+-%define TDX_WORK_AREA_MAILBOX_GDTR   (FixedPcdGet32 (PcdOvmfWorkAreaBase) + 128)
+ %define PT_ADDR(Offset)              (FixedPcdGet32 (PcdOvmfSecPageTablesBase) + (Offset))
+ %define TDX_WORK_AREA_PGTBL_READY    (FixedPcdGet32 (PcdOvmfWorkAreaBase) + 4)
+ %define PG_5_LEVEL                   (FixedPcdGetBool (PcdUse5LevelPageTable))
+@@ -33,6 +26,10 @@ SECTION .text
+ %define TDX_AP          2
+ %define TDX_AP_5_LEVEL  3
+ 
++%define CR4_PAE   (1 << 5)
++%define CR4_MCE   (1 << 6)
++%define CR4_LA57  (1 << 12)
++
+ BITS 64
+ 
+ %define TDVMCALL_EXPOSE_REGS_MASK       0xffc4
+@@ -91,7 +88,8 @@ AsmRelocateApMailBoxLoopStart:
+     test        r10, r10
+     jnz         Panic
+     mov         r8, r15
+-    mov         qword[rel mailbox_address], rbx
++    ; Out of line, for the reset vector to stay at its offset
++    jmp         PrepareReset
+ 
+ MailBoxLoop:
+     ; Spin until command set
+@@ -121,33 +119,33 @@ MailBoxTest:
+ Panic:
+     ud2
+ 
++;
++; The OS maps the page of the reset vector, which has all of this code and its
++; data, and need not map any other, nor this one as writable (ACPI 6.6, section
++; 5.2.12.19, Table 5.45). So until paging is off, nothing else is used, there is
++; no stack, and nothing is written. Several processors can be here at once.
++;
++align 8, db 0xcc
+ AsmRelocateApResetVector:
++    cli
+ 
+-.prepareStack:
+-    ; The stack can then be used to switch from long mode to compatibility mode
+-    mov rsp, STACK_TOP
++    ; Paging cannot be disabled while CR4.PCIDE is set, nor CR0.WP be cleared
++    ; while CR4.CET is, nor compatibility mode be entered while CR4.FRED is. So
++    ; keep only what long mode needs, and MCE, which a TD may not be able to change.
++    mov     rax, cr4
++    and     eax, CR4_PAE | CR4_MCE | CR4_LA57
++    mov     cr4, rax
+ 
+-.loadGDT:
+-    cli
+-    mov      rax, TDX_WORK_AREA_MAILBOX_GDTR
+-    lgdt     [rax]
+-
+-.loadSwicthModeCode:
+-    mov     rcx, dword 0x10    ; load long mode selector
+-    shl     rcx, 32
+-    lea     rdx, [LongMode]    ; assume address < 4G
+-    or      rcx, rdx
+-    push    rcx
+-
+-    mov     rcx, dword 0x08     ; load compatible mode selector
+-    shl     rcx, 32
+-    lea     rdx, [Compatible]  ; assume address < 4G
+-    or      rcx, rdx
+-    push    rcx
+-    retf
++    lea     rbx, [AsmRelocateApMailBoxLoopStart]    ; assume address < 4G
++    lgdt    [ResetGdtr]
++    jmp     far dword [CompatiblePointer]
+ 
+ BITS 32
+ Compatible:
++    ; Disable paging. Only enable  PE(bit 0), NE(bit 5), ET(bit 4) 0x31
++    mov     eax, dword 0x31
++    mov     cr0, eax
++
+     mov     eax, dword 0x18
+ ;     ; reload DS/ES/SS to make sure they are correct referred to current GDT
+     mov     ds, ax
+@@ -157,27 +155,9 @@ Compatible:
+     mov     fs, ax
+     mov     gs, ax
+ 
+-    ; Must clear the CR4.PCIDE before clearing paging
+-    mov     ecx, cr4
+-    btc     ecx, 17
+-    mov     cr4, ecx
+-    ;
+-    ; Disable paging
+-    ;
+-    mov     ecx, cr0
+-    btc     ecx, 31
+-    mov     cr0, ecx
+-    ;
+-RestoreCr0:
+-    ; Only enable  PE(bit 0), NE(bit 5), ET(bit 4) 0x31
+-    mov    eax, dword 0x31
+-    mov    cr0, eax
+-
+-
+-    ; Only Enable MCE(bit 6), VMXE(bit 13) 0x2040
+-    ; TDX enforeced the VMXE = 1 and mask it in VMM, so not set it.
+ RestoreCr4:
+-    mov     eax, 0x40
++    mov     eax, cr4
++    and     eax, CR4_MCE
+     mov     cr4, eax
+ 
+ %if PG_5_LEVEL
+@@ -209,15 +189,46 @@ EnablePaging:
+     bts     eax, 31                     ; set PG
+     mov     cr0, eax                    ; enable paging
+     ; return to LongMode
+-    retf
++    jmp     far dword [ebx + LongModePointer - AsmRelocateApMailBoxLoopStart]
+ 
+ BITS  64
+ LongMode:
+     mov      rbx, qword[rel mailbox_address]
+     jmp      AsmRelocateApMailBoxLoopStart
++
++;
++; Store what the reset vector needs and depends on where this code was copied to.
++; Each processor does it before it waits for commands, and stores the same.
++;
++PrepareReset:
++    mov      qword[rel mailbox_address], rbx
++    lea      rax, [ResetGdt]
++    mov      qword[rel ResetGdtr + 2], rax
++    lea      rax, [Compatible]
++    mov      dword[rel CompatiblePointer], eax
++    lea      rax, [LongMode]
++    mov      dword[rel LongModePointer], eax
++    jmp      MailBoxLoop
++
+ align 16
+ mailbox_address:
+     dq 0
++
++; All descriptors have the accessed bit set, for the processor not to write it.
++ResetGdt:
++    dq 0                                ; 0x0:  reserve
++    dq 0x00cf9b000000ffff               ; 0x8:  compatibility mode
++    dq 0x00af9b000000ffff               ; 0x10: for long mode
++    dq 0x00cf93000000ffff               ; 0x18: data
++ResetGdtr:
++    dw ResetGdtr - ResetGdt - 1
++    dq 0
++CompatiblePointer:
++    dd 0
++    dw 0x08
++LongModePointer:
++    dd 0
++    dw 0x10
+ BITS 64
+ AsmRelocateApMailBoxLoopEnd:
+ 
 diff --git a/UefiCpuPkg/CpuDxe/CpuPageTable.c b/UefiCpuPkg/CpuDxe/CpuPageTable.c
 index 4171c247b..51a88099d 100644
 --- a/UefiCpuPkg/CpuDxe/CpuPageTable.c
