@@ -14,3 +14,11 @@ started with
 The ovmf-kernel-aarch64.fd image is for machines without flash, such as
 Arm CCA Realms. QEMU loads it with "-kernel", and it takes no variable
 store.
+
+AMD SEV-SNP guests and Intel TDX guests have no flash either. QEMU loads
+the whole image for them with "-bios", which is the variable store
+followed by the code:
+"cat ovmf-vars-x86_64.fd ovmf-code-x86_64.fd > OVMF.fd".
+Such a guest starts from the variables in that image each time, and does
+not keep changes to them. Use the images without Secure Boot, as SMM is not
+available to these guests.

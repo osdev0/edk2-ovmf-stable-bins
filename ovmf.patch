@@ -592,6 +592,43 @@ index 0b642b72a..fc4bbd3a4 100644
    gEfiMdeModulePkgTokenSpaceGuid.PcdConOutRow|0
    gEfiMdeModulePkgTokenSpaceGuid.PcdConOutColumn|0
    gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiS3Enable|FALSE
+diff --git a/OvmfPkg/EmuVariableFvbRuntimeDxe/Fvb.c b/OvmfPkg/EmuVariableFvbRuntimeDxe/Fvb.c
+index b674ae67a..51a8fe88e 100644
+--- a/OvmfPkg/EmuVariableFvbRuntimeDxe/Fvb.c
++++ b/OvmfPkg/EmuVariableFvbRuntimeDxe/Fvb.c
+@@ -588,12 +588,8 @@ ValidateFvHeader (
+     HeaderLength = FwVolHeader->HeaderLength;
+   } else {
+     /*
+-     * In sev mode with varstore in pflash we must use MmioRead* functions so to
+-     * make sure the mov instruction used to access pflash/memory is supported
+-     * by the #VC handler instruction emulator.
+-     *
+-     * Note: Only sev + sev-es need proper pflash handling, sev-snp is like tdx
+-     * incompatible with pflash emulation.
++     * Use MmioRead* functions, as this may be in pflash. In sev mode, it is
++     * always in ram, see FvbInitialize().
+      */
+     Revision     = MmioRead8 ((UINTN)(&FwVolHeader->Revision));
+     Signature    = MmioRead32 ((UINTN)(&FwVolHeader->Signature));
+@@ -816,7 +812,16 @@ FvbInitialize (
+   //
+   if (Initialize) {
+     Template = (VOID *)(UINTN)PcdGet32 (PcdOvmfFlashNvStorageVariableBase);
+-    Status   = ValidateFvHeader (Template);
++    if (CC_GUEST_IS_SEV (PcdGet64 (PcdConfidentialComputingGuestAttr))) {
++      //
++      // PlatformPei has tried that already. The template may be private memory,
++      // but is mapped as shared by now.
++      //
++      Status = EFI_NOT_FOUND;
++    } else {
++      Status = ValidateFvHeader (Template);
++    }
++
+     if (!EFI_ERROR (Status)) {
+       DEBUG ((DEBUG_INFO, "EMU Variable FVB: Initialized FV from ROM template.\n"));
+       CopyMem (Ptr, Template, EMU_FVB_SIZE);
 diff --git a/OvmfPkg/Include/Dsc/OvmfDisplayPcds.dsc.inc b/OvmfPkg/Include/Dsc/OvmfDisplayPcds.dsc.inc
 index ecd22b0bd..19b806210 100644
 --- a/OvmfPkg/Include/Dsc/OvmfDisplayPcds.dsc.inc
@@ -1247,6 +1284,162 @@ index 39b0e2e47..eb7f7225e 100644
    if (Valid) {
      /*
       * Due to the sign extension we can use only the lower half of the
+diff --git a/OvmfPkg/Library/PlatformInitLib/Platform.c b/OvmfPkg/Library/PlatformInitLib/Platform.c
+index db01c45c6..ec1d6b78c 100644
+--- a/OvmfPkg/Library/PlatformInitLib/Platform.c
++++ b/OvmfPkg/Library/PlatformInitLib/Platform.c
+@@ -790,8 +790,6 @@ PlatformValidateNvVarStore (
+   EFI_FIRMWARE_VOLUME_HEADER     *NvVarStoreFvHeader;
+   VARIABLE_STORE_HEADER          *NvVarStoreHeader;
+   AUTHENTICATED_VARIABLE_HEADER  *VariableHeader;
+-  BOOLEAN                        Retry;
+-  EFI_STATUS                     Status;
+ 
+   static EFI_GUID  FvHdrGUID       = EFI_SYSTEM_NV_DATA_FV_GUID;
+   static EFI_GUID  VarStoreHdrGUID = EFI_AUTHENTICATED_VARIABLE_GUID;
+@@ -810,15 +808,6 @@ PlatformValidateNvVarStore (
+   //
+   NvVarStoreFvHeader = (EFI_FIRMWARE_VOLUME_HEADER *)NvVarStoreBase;
+ 
+-  //
+-  // SEV and SEV-ES can use separate flash devices for OVMF code and
+-  // OVMF variables. In this case, the OVMF variables will need to be
+-  // mapped unencrypted. If the initial validation fails, remap the
+-  // NV variable store as unencrypted and retry the validation.
+-  //
+-  Retry = MemEncryptSevIsEnabled ();
+-
+-RETRY:
+   if ((!IsZeroBuffer (NvVarStoreFvHeader->ZeroVector, 16)) ||
+       (!CompareGuid (&FvHdrGUID, &NvVarStoreFvHeader->FileSystemGuid)) ||
+       (NvVarStoreFvHeader->Signature != EFI_FVH_SIGNATURE) ||
+@@ -828,24 +817,8 @@ RETRY:
+       (NvVarStoreFvHeader->FvLength != NvVarStoreSize)
+       )
+   {
+-    if (!Retry) {
+-      DEBUG ((DEBUG_ERROR, "NvVarStore FV headers were invalid.\n"));
+-      return FALSE;
+-    }
+-
+-    DEBUG ((DEBUG_INFO, "Remapping NvVarStore as shared\n"));
+-    Status = MemEncryptSevClearMmioPageEncMask (
+-               0,
+-               (UINTN)NvVarStoreBase,
+-               EFI_SIZE_TO_PAGES (NvVarStoreSize)
+-               );
+-    if (EFI_ERROR (Status)) {
+-      DEBUG ((DEBUG_ERROR, "Failed to map NvVarStore as shared\n"));
+-      return FALSE;
+-    }
+-
+-    Retry = FALSE;
+-    goto RETRY;
++    DEBUG ((DEBUG_ERROR, "NvVarStore FV headers were invalid.\n"));
++    return FALSE;
+   }
+ 
+   //
+@@ -958,6 +931,38 @@ PlatformReserveEmuVariableNvStore (
+   return VariableStore;
+ }
+ 
++/**
++ Copy the NvVarStore from flash or from the ROM image, and check the integrity
++ of the copy. The hypervisor of an SEV guest may be able to change the original.
++
++ @param[out] EmuVariableNvStore - A pointer to EmuVariableNvStore
++ @param[in]  Base               - A pointer to the NvVarStore
++ @param[in]  Size               - The size to copy
++
++ @retval  TRUE   - The copy is valid.
++ @retval  FALSE  - The copy is invalid.
++ */
++STATIC
++BOOLEAN
++CopyNvVarStore (
++  OUT UINT64           *EmuVariableNvStore,
++  IN  volatile UINT64  *Base,
++  IN  UINT32           Size
++  )
++{
++  UINT32  Index;
++
++  //
++  // There may be nothing at Base. The hypervisor of an SEV guest then cannot
++  // emulate string instructions, such as those in CopyMem().
++  //
++  for (Index = 0; Index < Size / sizeof (UINT64); Index++) {
++    EmuVariableNvStore[Index] = Base[Index];
++  }
++
++  return PlatformValidateNvVarStore ((UINT8 *)EmuVariableNvStore, PcdGet32 (PcdCfvRawDataSize));
++}
++
+ /**
+  When OVMF is lauched with -bios parameter, UEFI variables will be
+  partially emulated, and non-volatile variables may lose their contents
+@@ -977,9 +982,11 @@ PlatformInitEmuVariableNvStore (
+   IN VOID  *EmuVariableNvStore
+   )
+ {
+-  UINT8   *Base;
+-  UINT32  Size;
+-  UINT32  EmuVariableNvStoreSize;
++  UINT8       *Base;
++  UINT32      Size;
++  UINT32      EmuVariableNvStoreSize;
++  BOOLEAN     Valid;
++  EFI_STATUS  Status;
+ 
+   EmuVariableNvStoreSize = 2 * PcdGet32 (PcdFlashNvStorageFtwSpareSize);
+   if ((EmuVariableNvStore == NULL) || (EmuVariableNvStoreSize == 0)) {
+@@ -991,14 +998,32 @@ PlatformInitEmuVariableNvStore (
+   Size = (UINT32)PcdGet32 (PcdFlashNvStorageVariableSize);
+   ASSERT (Size < EmuVariableNvStoreSize);
+ 
+-  if (!PlatformValidateNvVarStore (Base, PcdGet32 (PcdCfvRawDataSize))) {
+-    ASSERT (FALSE);
++  Valid = CopyNvVarStore (EmuVariableNvStore, (UINT64 *)Base, Size);
++
++  //
++  // SEV and SEV-ES can use separate flash devices for OVMF code and
++  // OVMF variables. In this case, the OVMF variables will need to be
++  // mapped unencrypted. If the initial validation fails, remap the
++  // NV variable store as unencrypted and retry the validation.
++  // SEV-SNP has no flash devices, and must not access its image as shared.
++  //
++  if (!Valid && MemEncryptSevIsEnabled () && !MemEncryptSevSnpIsEnabled ()) {
++    DEBUG ((DEBUG_INFO, "Remapping NvVarStore as shared\n"));
++    Status = MemEncryptSevClearMmioPageEncMask (0, (UINTN)Base, EFI_SIZE_TO_PAGES (Size));
++    if (EFI_ERROR (Status)) {
++      DEBUG ((DEBUG_ERROR, "Failed to map NvVarStore as shared\n"));
++    } else {
++      Valid = CopyNvVarStore (EmuVariableNvStore, (UINT64 *)Base, Size);
++    }
++  }
++
++  if (!Valid) {
++    ZeroMem (EmuVariableNvStore, Size);
++    ASSERT (!FeaturePcdGet (PcdSecureBootSupported));
+     return EFI_INVALID_PARAMETER;
+   }
+ 
+   DEBUG ((DEBUG_INFO, "Init EmuVariableNvStore with the content in FlashNvStorage\n"));
+ 
+-  CopyMem (EmuVariableNvStore, Base, Size);
+-
+   return EFI_SUCCESS;
+ }
+diff --git a/OvmfPkg/Library/PlatformInitLib/PlatformInitLib.inf b/OvmfPkg/Library/PlatformInitLib/PlatformInitLib.inf
+index 9df218c65..78f8967d6 100644
+--- a/OvmfPkg/Library/PlatformInitLib/PlatformInitLib.inf
++++ b/OvmfPkg/Library/PlatformInitLib/PlatformInitLib.inf
+@@ -119,3 +119,4 @@
+ 
+ [FeaturePcd]
+   gEfiMdeModulePkgTokenSpaceGuid.PcdDxeIplSwitchToLongMode
++  gUefiOvmfPkgTokenSpaceGuid.PcdSecureBootSupported
 diff --git a/OvmfPkg/LocalApicTimerDxe/LocalApicTimerDxe.c b/OvmfPkg/LocalApicTimerDxe/LocalApicTimerDxe.c
 index 4870a8085..5abc31ffa 100644
 --- a/OvmfPkg/LocalApicTimerDxe/LocalApicTimerDxe.c
@@ -2522,6 +2715,39 @@ index 937663f80..f3d6d6367 100644
    //
    // Check and perform SEV-SNP initialization if required. This need to be
    // done before the GHCB page is made shared in the AmdSevEsInitialize(). This
+diff --git a/OvmfPkg/PlatformPei/Platform.c b/OvmfPkg/PlatformPei/Platform.c
+index c2085cdd4..3607398e0 100644
+--- a/OvmfPkg/PlatformPei/Platform.c
++++ b/OvmfPkg/PlatformPei/Platform.c
+@@ -231,6 +231,16 @@ ReserveEmuVariableNvStore (
+   if (FeaturePcdGet (PcdSecureBootSupported)) {
+     // restore emulated VarStore from pristine ROM copy
+     PlatformInitEmuVariableNvStore ((VOID *)(UINTN)VariableStore);
++  } else if (MemEncryptSevIsEnabled () &&
++             !PlatformValidateNvVarStore ((UINT8 *)(UINTN)VariableStore, PcdGet32 (PcdCfvRawDataSize)))
++  {
++    //
++    // No VarStore has survived a VM reboot, so take the ROM copy. Other guests
++    // leave that to EmuVariableFvbRuntimeDxe, but an image that the guest was
++    // launched with is encrypted, and is mapped like that in PEI only. In DXE,
++    // it is mapped like flash, and the flash driver may have written to it.
++    //
++    PlatformInitEmuVariableNvStore ((VOID *)(UINTN)VariableStore);
+   }
+ 
+   ASSERT_RETURN_ERROR (PcdStatus);
+diff --git a/OvmfPkg/PlatformPei/PlatformPei.inf b/OvmfPkg/PlatformPei/PlatformPei.inf
+index 1f1616c56..29aa56fc4 100644
+--- a/OvmfPkg/PlatformPei/PlatformPei.inf
++++ b/OvmfPkg/PlatformPei/PlatformPei.inf
+@@ -103,6 +103,7 @@
+   gUefiOvmfPkgTokenSpaceGuid.PcdXenPvhStartOfDayStructPtr
+   gUefiOvmfPkgTokenSpaceGuid.PcdXenPvhStartOfDayStructPtrSize
+   gUefiOvmfPkgTokenSpaceGuid.PcdSecureBootSupported
++  gUefiOvmfPkgTokenSpaceGuid.PcdCfvRawDataSize
+   gEfiMdePkgTokenSpaceGuid.PcdGuidedExtractHandlerTableAddress
+   gEfiMdePkgTokenSpaceGuid.PcdPciExpressBaseAddress
+   gEfiMdeModulePkgTokenSpaceGuid.PcdFlashNvStorageFtwSpareSize
 diff --git a/OvmfPkg/QemuRamfbDxe/AArch64/ShareFramebuffer.c b/OvmfPkg/QemuRamfbDxe/AArch64/ShareFramebuffer.c
 new file mode 100644
 index 000000000..d52831eb1
