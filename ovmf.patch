@@ -4121,7 +4121,7 @@ index 8150eb7df..5fba2f615 100644
      mov     rax, dr7
      push    rax
 diff --git a/UefiCpuPkg/Library/MpInitLib/AmdSev.c b/UefiCpuPkg/Library/MpInitLib/AmdSev.c
-index 8ffb1b546..25c286310 100644
+index 8ffb1b546..8a82815bf 100644
 --- a/UefiCpuPkg/Library/MpInitLib/AmdSev.c
 +++ b/UefiCpuPkg/Library/MpInitLib/AmdSev.c
 @@ -159,9 +159,13 @@ AllocateSevEsAPMemory (
@@ -4139,11 +4139,168 @@ index 8ffb1b546..25c286310 100644
    }
  }
  
+@@ -215,13 +219,15 @@ SetSevEsJumpTable (
+ }
+ 
+ /**
+-  The function puts the AP in halt loop.
++  The function puts the AP in halt loop until there is work for it.
+ 
+-  @param[in]  CpuMpData  The pointer to CPU MP Data structure.
++  @param[in]  CpuMpData        The pointer to CPU MP Data structure.
++  @param[in]  ApStartupSignal  The pointer to the start-up signal of the AP.
+ **/
+ VOID
+ SevEsPlaceApHlt (
+-  CPU_MP_DATA  *CpuMpData
++  CPU_MP_DATA      *CpuMpData,
++  volatile UINT32  *ApStartupSignal
+   )
+ {
+   MSR_SEV_ES_GHCB_REGISTER  Msr;
+@@ -229,6 +235,7 @@ SevEsPlaceApHlt (
+   UINT64                    Status;
+   BOOLEAN                   DoDecrement;
+   BOOLEAN                   InterruptState;
++  UINTN                     ProcessorNumber;
+ 
+   DoDecrement = (BOOLEAN)(CpuMpData->InitFlag == ApInitConfig);
+ 
+@@ -251,19 +258,38 @@ SevEsPlaceApHlt (
+     Status = CcExitVmgExit (Ghcb, SVM_EXIT_AP_RESET_HOLD, 0, 0);
+     if ((Status == 0) && (Ghcb->SaveArea.SwExitInfo2 != 0)) {
+       CcExitVmgDone (Ghcb, InterruptState);
+-      break;
++
++      //
++      // Awakened in a new phase? Use the new CpuMpData
++      //
++      if (CpuMpData->NewCpuMpData != NULL) {
++        CpuMpData = CpuMpData->NewCpuMpData;
++        GetProcessorNumber (CpuMpData, &ProcessorNumber);
++        ApStartupSignal = CpuMpData->CpuData[ProcessorNumber].StartupApSignal;
++      }
++
++      //
++      // Take the work, if there is any. A broadcast for others ends the hold too,
++      // and so may a SIPI that came before it, if the hypervisor has kept that.
++      // If the AP was at work that had run out of time, it has changed its state
++      // after the BSP did.
++      //
++      if (*ApStartupSignal != 0) {
++        GetProcessorNumber (CpuMpData, &ProcessorNumber);
++        CpuMpData->CpuData[ProcessorNumber].State = CpuStateReady;
++        while (InterlockedCompareExchange32 ((UINT32 *)ApStartupSignal, WAKEUP_AP_SIGNAL, 0) != WAKEUP_AP_SIGNAL) {
++          CpuPause ();
++        }
++
++        break;
++      }
++
++      continue;
+     }
+ 
+     CcExitVmgDone (Ghcb, InterruptState);
+   }
+ 
+-  //
+-  // Awakened in a new phase? Use the new CpuMpData
+-  //
+-  if (CpuMpData->NewCpuMpData != NULL) {
+-    CpuMpData = CpuMpData->NewCpuMpData;
+-  }
+-
+   MpInitLibSevEsAPReset (Ghcb, CpuMpData);
+ }
+ 
 diff --git a/UefiCpuPkg/Library/MpInitLib/MpLib.c b/UefiCpuPkg/Library/MpInitLib/MpLib.c
-index 002bc3dea..d3e26c0c8 100644
+index 002bc3dea..91cd38944 100644
 --- a/UefiCpuPkg/Library/MpInitLib/MpLib.c
 +++ b/UefiCpuPkg/Library/MpInitLib/MpLib.c
-@@ -1259,6 +1259,11 @@ AllocateResetVectorBelow1Mb (
+@@ -683,17 +683,19 @@ InitializeApData (
+ /**
+   This function place APs in Halt loop.
+ 
+-  @param[in] CpuMpData        Pointer to CPU MP Data
++  @param[in] CpuMpData              Pointer to CPU MP Data
++  @param[in] ApStartupSignalBuffer  Pointer to Ap Startup Signal Buffer
+ **/
+ VOID
+ PlaceAPInHltLoop (
+-  IN CPU_MP_DATA  *CpuMpData
++  IN CPU_MP_DATA      *CpuMpData,
++  IN volatile UINT32  *ApStartupSignalBuffer
+   )
+ {
+   while (TRUE) {
+     DisableInterrupts ();
+     if (CpuMpData->UseSevEsAPMethod) {
+-      SevEsPlaceApHlt (CpuMpData);
++      SevEsPlaceApHlt (CpuMpData, ApStartupSignalBuffer);
+     } else {
+       CpuSleep ();
+     }
+@@ -955,7 +957,7 @@ ApWakeupFunction (
+     // Place AP is specified loop mode
+     //
+     if (CpuMpData->ApLoopMode == ApInHltLoop) {
+-      PlaceAPInHltLoop (CpuMpData);
++      PlaceAPInHltLoop (CpuMpData, ApStartupSignalBuffer);
+       //
+       // Never run here
+       //
+@@ -1022,6 +1024,50 @@ WaitApWakeup (
+   }
+ }
+ 
++/**
++  Let an SEV-ES AP take its work, and wake it up again for as long as it does not.
++
++  A SIPI only completes an AP Reset Hold that the AP is in already (GHCB
++  specification, 56421 rev. 2.04, section 4.3.1). It is lost if the AP is still on
++  its way there, or at work that has run out of time. The BSP cannot see that.
++
++  @param[in] CpuMpData        Pointer to CPU MP Data
++  @param[in] ProcessorNumber  The handle number of the AP
++**/
++STATIC
++VOID
++SevEsWaitApWakeup (
++  IN CPU_MP_DATA  *CpuMpData,
++  IN UINTN        ProcessorNumber
++  )
++{
++  volatile UINT32  *Signal;
++  UINTN            Count;
++
++  Signal = CpuMpData->CpuData[ProcessorNumber].StartupApSignal;
++  while (*Signal == WAKEUP_AP_PENDING_SIGNAL) {
++    *Signal = WAKEUP_AP_SIGNAL;
++
++    //
++    // Give the AP plenty of time. If it has no use for a SIPI, and the hypervisor
++    // keeps that, its next hold ends at once.
++    //
++    for (Count = 0; (Count < 10000) && (*Signal != 0); Count++) {
++      MicroSecondDelay (10);
++    }
++
++    //
++    // INIT resets the local APIC, so it must not come once the AP has taken the work.
++    //
++    if (InterlockedCompareExchange32 ((UINT32 *)Signal, WAKEUP_AP_SIGNAL, WAKEUP_AP_PENDING_SIGNAL) == WAKEUP_AP_SIGNAL) {
++      SendInitSipiSipi (
++        ((CPU_INFO_IN_HOB *)(UINTN)CpuMpData->CpuInfoInHob)[ProcessorNumber].ApicId,
++        (UINT32)CpuMpData->WakeupBuffer
++        );
++    }
++  }
++}
++
+ /**
+   Calculate the size of the reset vector.
+ 
+@@ -1259,6 +1305,11 @@ AllocateResetVectorBelow1Mb (
          ASSERT (FALSE);
          CpuDeadLoop ();
        }
@@ -4155,6 +4312,118 @@ index 002bc3dea..d3e26c0c8 100644
      }
    }
  
+@@ -1352,7 +1403,8 @@ WakeUpAP (
+         CpuData->ApFunctionArgument = (UINTN)ProcedureArgument;
+         SetApState (CpuData, CpuStateReady);
+         if (CpuMpData->InitFlag == ApInitDone) {
+-          *(UINT32 *)CpuData->StartupApSignal = WAKEUP_AP_SIGNAL;
++          *(UINT32 *)CpuData->StartupApSignal =
++            CpuMpData->UseSevEsAPMethod ? WAKEUP_AP_PENDING_SIGNAL : WAKEUP_AP_SIGNAL;
+         }
+       }
+     }
+@@ -1457,6 +1509,10 @@ WakeUpAP (
+       for (Index = 0; Index < CpuMpData->CpuCount; Index++) {
+         CpuData = &CpuMpData->CpuData[Index];
+         if (Index != CpuMpData->BspNumber) {
++          if (CpuMpData->UseSevEsAPMethod) {
++            SevEsWaitApWakeup (CpuMpData, Index);
++          }
++
+           WaitApWakeup (CpuData->StartupApSignal);
+         }
+       }
+@@ -1470,7 +1526,8 @@ WakeUpAP (
+     // Wakeup specified AP
+     //
+     ASSERT (CpuMpData->InitFlag == ApInitDone);
+-    *(UINT32 *)CpuData->StartupApSignal = WAKEUP_AP_SIGNAL;
++    *(UINT32 *)CpuData->StartupApSignal =
++      CpuMpData->UseSevEsAPMethod ? WAKEUP_AP_PENDING_SIGNAL : WAKEUP_AP_SIGNAL;
+     if (ResetVectorRequired) {
+       CpuInfoInHob = (CPU_INFO_IN_HOB *)(UINTN)CpuMpData->CpuInfoInHob;
+ 
+@@ -1496,6 +1553,10 @@ WakeUpAP (
+     //
+     // Wait specified AP waken up
+     //
++    if (CpuMpData->UseSevEsAPMethod) {
++      SevEsWaitApWakeup (CpuMpData, ProcessorNumber);
++    }
++
+     WaitApWakeup (CpuData->StartupApSignal);
+   }
+ 
+@@ -1766,6 +1827,13 @@ ResetProcessorToIdleState (
+     CpuPause ();
+   }
+ 
++  //
++  // INIT does not abort the work of an SEV-ES AP, so the count may be from that.
++  //
++  while (CpuMpData->UseSevEsAPMethod && (GetApState (&CpuMpData->CpuData[ProcessorNumber]) != CpuStateFinished)) {
++    CpuPause ();
++  }
++
+   SetApState (&CpuMpData->CpuData[ProcessorNumber], CpuStateIdle);
+ }
+ 
+@@ -2399,10 +2467,6 @@ MpInitLibInitialize (
+     // from HOB
+     //
+     CpuMpData->InitFlag = ApInitDone;
+-    if (CpuMpData->UseSevEsAPMethod) {
+-      AmdSevUpdateCpuMpData (CpuMpData);
+-    }
+-
+     CpuMpData->CpuCount = MaxLogicalProcessorNumber;
+     CpuInfoInHob        = (CPU_INFO_IN_HOB *)(UINTN)CpuMpData->CpuInfoInHob;
+     for (MpHandOff = FirstMpHandOff;
+@@ -2421,6 +2485,10 @@ MpInitLibInitialize (
+       }
+     }
+ 
++    if (CpuMpData->UseSevEsAPMethod) {
++      AmdSevUpdateCpuMpData (CpuMpData);
++    }
++
+     MpHandOffConfig = GetMpHandOffConfigHob ();
+     if (MpHandOffConfig == NULL) {
+       DEBUG ((
+diff --git a/UefiCpuPkg/Library/MpInitLib/MpLib.h b/UefiCpuPkg/Library/MpInitLib/MpLib.h
+index 30245e325..f127159d5 100644
+--- a/UefiCpuPkg/Library/MpInitLib/MpLib.h
++++ b/UefiCpuPkg/Library/MpInitLib/MpLib.h
+@@ -44,6 +44,10 @@
+ 
+ #define WAKEUP_AP_SIGNAL  SIGNATURE_32 ('S', 'T', 'A', 'P')
+ //
++// There is work for an SEV-ES AP, but INIT-SIPI-SIPI is still being sent to it.
++//
++#define WAKEUP_AP_PENDING_SIGNAL  SIGNATURE_32 ('P', 'E', 'N', 'D')
++//
+ // To trigger the start-up signal, BSP writes the specified
+ // StartupSignalValue to the StartupSignalAddress of each processor.
+ // This address is monitored by the APs, and as soon as they receive
+@@ -873,13 +877,15 @@ SetSevEsJumpTable (
+   );
+ 
+ /**
+-  The function puts the AP in halt loop.
++  The function puts the AP in halt loop until there is work for it.
+ 
+-  @param[in]  CpuMpData  The pointer to CPU MP Data structure.
++  @param[in]  CpuMpData        The pointer to CPU MP Data structure.
++  @param[in]  ApStartupSignal  The pointer to the start-up signal of the AP.
+ **/
+ VOID
+ SevEsPlaceApHlt (
+-  CPU_MP_DATA  *CpuMpData
++  CPU_MP_DATA      *CpuMpData,
++  volatile UINT32  *ApStartupSignal
+   );
+ 
+ /**
 diff --git a/UefiCpuPkg/Library/MpInitLib/X64/AmdSev.c b/UefiCpuPkg/Library/MpInitLib/X64/AmdSev.c
 index 56cd7a113..f4ce2b911 100644
 --- a/UefiCpuPkg/Library/MpInitLib/X64/AmdSev.c
