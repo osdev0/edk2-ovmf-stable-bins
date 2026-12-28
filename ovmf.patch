@@ -1105,11 +1105,63 @@ index 9e89556b1..ad08c1628 100644
    MemoryAllocationLib
    PcdLib
    PlatformBmPrintScLib
+diff --git a/OvmfPkg/Library/PlatformInitLib/IntelTdx.c b/OvmfPkg/Library/PlatformInitLib/IntelTdx.c
+index 26d93169b..678cb4bf3 100644
+--- a/OvmfPkg/Library/PlatformInitLib/IntelTdx.c
++++ b/OvmfPkg/Library/PlatformInitLib/IntelTdx.c
+@@ -92,6 +92,8 @@ TransferTdxHobList (
+   EFI_PEI_HOB_POINTERS         Hob;
+   EFI_RESOURCE_TYPE            ResourceType;
+   EFI_RESOURCE_ATTRIBUTE_TYPE  ResourceAttribute;
++  EFI_PHYSICAL_ADDRESS         LegacyStart;
++  EFI_PHYSICAL_ADDRESS         LegacyEnd;
+   VOID                         *GuidedData;
+ 
+   //
+@@ -116,6 +118,19 @@ TransferTdxHobList (
+             );
+         }
+ 
++        //
++        // Reserve what memory there is in the video memory and legacy BIOS region
++        // from 640 KB to 1 MB, as a VGA adapter answers there once it is turned on.
++        // It stays accepted and private, as an OS may look for option ROMs there.
++        //
++        LegacyStart = MAX (Hob.ResourceDescriptor2->PhysicalStart, BASE_512KB + BASE_128KB);
++        LegacyEnd   = MIN (Hob.ResourceDescriptor2->PhysicalStart + Hob.ResourceDescriptor2->ResourceLength, BASE_1MB);
++        if ((LegacyStart < LegacyEnd) &&
++            ((ResourceType == EFI_RESOURCE_SYSTEM_MEMORY) || (ResourceType == EFI_RESOURCE_MEMORY_UNACCEPTED)))
++        {
++          BuildMemoryAllocationHob (LegacyStart, LegacyEnd - LegacyStart, EfiReservedMemoryType);
++        }
++
+         break;
+       case EFI_HOB_TYPE_MEMORY_ALLOCATION:
+         BuildMemoryAllocationHob (
 diff --git a/OvmfPkg/Library/PlatformInitLib/MemDetect.c b/OvmfPkg/Library/PlatformInitLib/MemDetect.c
-index 39b0e2e47..1c3a8a62e 100644
+index 39b0e2e47..eb7f7225e 100644
 --- a/OvmfPkg/Library/PlatformInitLib/MemDetect.c
 +++ b/OvmfPkg/Library/PlatformInitLib/MemDetect.c
-@@ -690,6 +690,7 @@ PlatformAddressWidthFromCpuid (
+@@ -180,6 +180,18 @@ PlatformGetLowMemoryCB (
+     return;
+   }
+ 
++  //
++  // A TD HOB may have no memory in the video memory and legacy BIOS region from
++  // 640 KB to 1 MB, or only in a part of it. Low memory does not end there.
++  //
++  if ((PlatformInfoHob->LowMemory >= BASE_512KB + BASE_128KB) &&
++      (PlatformInfoHob->LowMemory < E820Entry->BaseAddr) &&
++      (E820Entry->BaseAddr <= BASE_1MB) &&
++      TdIsEnabled ())
++  {
++    PlatformInfoHob->LowMemory = (UINT32)E820Entry->BaseAddr;
++  }
++
+   if (E820Entry->BaseAddr != PlatformInfoHob->LowMemory) {
+     return;
+   }
+@@ -690,6 +702,7 @@ PlatformAddressWidthFromCpuid (
    UINT32    RegEax, RegEbx, RegEcx, RegEdx, Max;
    UINT8     PhysBits;
    UINT8     GuestPhysBits;
@@ -1117,7 +1169,7 @@ index 39b0e2e47..1c3a8a62e 100644
    CHAR8     Signature[13];
    IA32_CR4  Cr4;
    BOOLEAN   Valid         = FALSE;
-@@ -754,6 +755,21 @@ PlatformAddressWidthFromCpuid (
+@@ -754,6 +767,21 @@ PlatformAddressWidthFromCpuid (
      PhysBits = GuestPhysBits;
    }
  
