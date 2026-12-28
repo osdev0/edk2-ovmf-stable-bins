@@ -3412,6 +3412,22 @@ index 8ffb1b546..25c286310 100644
    }
  }
  
+diff --git a/UefiCpuPkg/Library/MpInitLib/MpLib.c b/UefiCpuPkg/Library/MpInitLib/MpLib.c
+index 002bc3dea..d3e26c0c8 100644
+--- a/UefiCpuPkg/Library/MpInitLib/MpLib.c
++++ b/UefiCpuPkg/Library/MpInitLib/MpLib.c
+@@ -1259,6 +1259,11 @@ AllocateResetVectorBelow1Mb (
+         ASSERT (FALSE);
+         CpuDeadLoop ();
+       }
++
++      //
++      // The stacks grow down from the end of the buffer, one below the other.
++      //
++      CpuMpData->SevEsAPResetStackStart += ApResetStackSize;
+     }
+   }
+ 
 diff --git a/UefiCpuPkg/Library/MpInitLib/X64/AmdSev.c b/UefiCpuPkg/Library/MpInitLib/X64/AmdSev.c
 index 56cd7a113..f4ce2b911 100644
 --- a/UefiCpuPkg/Library/MpInitLib/X64/AmdSev.c
