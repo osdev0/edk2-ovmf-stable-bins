@@ -1218,6 +1218,274 @@ index dd42cf005..a5314821c 100644
  INF  MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassStorageDxe.inf
  
  INF  OvmfPkg/QemuVideoDxe/QemuVideoDxe.inf
+diff --git a/OvmfPkg/QemuRamfbDxe/AArch64/ShareFramebuffer.c b/OvmfPkg/QemuRamfbDxe/AArch64/ShareFramebuffer.c
+new file mode 100644
+index 000000000..d52831eb1
+--- /dev/null
++++ b/OvmfPkg/QemuRamfbDxe/AArch64/ShareFramebuffer.c
+@@ -0,0 +1,60 @@
++/** @file
++  Share the framebuffer of ramfb with the host in Arm CCA Realms.
++
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++
++  @par Specification Reference:
++  Realm Management Monitor specification, DEN0137 2.0-rel0, sections A5.2 and
++  B5.4.7
++
++**/
++
++#include <Library/ArmCcaLib.h>
++#include <Library/ArmCcaRsiLib.h>
++#include <Library/ArmMmuLib.h>
++
++#include "../QemuRamfb.h"
++
++/**
++  Share the framebuffer with the host, if the guest's memory is private.
++
++  @param[in]  Base    Address of the framebuffer
++  @param[in]  Pages   Number of the framebuffer's pages
++  @param[out] Shared  TRUE if the framebuffer had to be shared, so that what it
++                      held is lost, FALSE if the host sees all of the memory
++
++  @retval EFI_SUCCESS  The host sees the framebuffer.
++  @retval others       The framebuffer could not be shared. Any part of it may be,
++                       so that its pages can neither be used nor freed.
++
++**/
++EFI_STATUS
++QemuRamfbShareFramebuffer (
++  IN  EFI_PHYSICAL_ADDRESS  Base,
++  IN  UINTN                 Pages,
++  OUT BOOLEAN               *Shared
++  )
++{
++  EFI_STATUS  Status;
++
++  *Shared = ArmCcaIsRealm ();
++  if (!*Shared) {
++    return EFI_SUCCESS;
++  }
++
++  //
++  // Map the Unprotected IPAs in place of the Protected ones, and give the latter
++  // up, so that the Host can put the memory at the former.
++  //
++  Status = ArmCcaSetMemoryProtectionAttribute (Base, EFI_PAGES_TO_SIZE (Pages), TRUE);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  return ArmCcaRsiSetIpaState (
++           (UINT64 *)(UINTN)Base,
++           EFI_PAGES_TO_SIZE (Pages),
++           RipasEmpty,
++           ARM_CCA_RIPAS_CHANGE_FLAGS_RSI_CHANGE_DESTROYED
++           );
++}
+diff --git a/OvmfPkg/QemuRamfbDxe/QemuRamfb.c b/OvmfPkg/QemuRamfbDxe/QemuRamfb.c
+index 5a1044f0d..ae98f00cc 100644
+--- a/OvmfPkg/QemuRamfbDxe/QemuRamfb.c
++++ b/OvmfPkg/QemuRamfbDxe/QemuRamfb.c
+@@ -21,6 +21,8 @@
+ 
+ #include <Guid/QemuRamfb.h>
+ 
++#include "QemuRamfb.h"
++
+ #define RAMFB_FORMAT  0x34325258 /* DRM_FORMAT_XRGB8888 */
+ #define RAMFB_BPP     4
+ 
+@@ -251,6 +253,7 @@ InitializeQemuRamfb (
+   UINTN                     FbSize, MaxFbSize, Pages;
+   UINTN                     FwCfgSize;
+   UINTN                     Index;
++  BOOLEAN                   Shared;
+ 
+   if (!QemuFwCfgIsAvailable ()) {
+     DEBUG ((DEBUG_INFO, "Ramfb: no FwCfg\n"));
+@@ -313,6 +316,20 @@ InitializeQemuRamfb (
+   mQemuRamfbMode.FrameBufferSize = MaxFbSize;
+   mQemuRamfbMode.FrameBufferBase = FbBase;
+ 
++  Shared = FALSE;
++ #if defined (MDE_CPU_X64) || defined (MDE_CPU_AARCH64)
++  Status = QemuRamfbShareFramebuffer (FbBase, Pages, &Shared);
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_ERROR, "Ramfb: sharing the framebuffer failed: %r\n", Status));
++    return Status;
++  }
++
++  if (Shared) {
++    ZeroMem ((VOID *)(UINTN)FbBase, MaxFbSize);
++  }
++
++ #endif
++
+   //
+   // 800 x 600
+   //
+@@ -435,6 +452,12 @@ FreeRamfbHandle:
+ FreeRamfbDevicePath:
+   FreePool (RamfbDevicePath);
+ FreeFramebuffer:
+-  FreePages ((VOID *)(UINTN)mQemuRamfbMode.FrameBufferBase, Pages);
++  //
++  // Whoever got shared pages next would take them for private ones.
++  //
++  if (!Shared) {
++    FreePages ((VOID *)(UINTN)mQemuRamfbMode.FrameBufferBase, Pages);
++  }
++
+   return Status;
+ }
+diff --git a/OvmfPkg/QemuRamfbDxe/QemuRamfb.h b/OvmfPkg/QemuRamfbDxe/QemuRamfb.h
+new file mode 100644
+index 000000000..72d35c7f9
+--- /dev/null
++++ b/OvmfPkg/QemuRamfbDxe/QemuRamfb.h
+@@ -0,0 +1,39 @@
++/** @file
++  Functions that the QEMU ramfb driver has on some architectures only.
++
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++
++**/
++
++#pragma once
++
++#include <PiDxe.h>
++
++#if defined (MDE_CPU_X64) || defined (MDE_CPU_AARCH64)
++
++/**
++  Share the framebuffer with the host, if the guest's memory is private.
++
++  The framebuffer stays shared, and mapped as such, for good: whatever comes
++  after the firmware goes on drawing there. That is why this does not go by way
++  of a protocol that manages shared buffers. Each of them makes all that it
++  shared private again in ExitBootServices().
++
++  @param[in]  Base    Address of the framebuffer
++  @param[in]  Pages   Number of the framebuffer's pages
++  @param[out] Shared  TRUE if the framebuffer had to be shared, so that what it
++                      held is lost, FALSE if the host sees all of the memory
++
++  @retval EFI_SUCCESS  The host sees the framebuffer.
++  @retval others       The framebuffer could not be shared. Any part of it may be,
++                       so that its pages can neither be used nor freed.
++
++**/
++EFI_STATUS
++QemuRamfbShareFramebuffer (
++  IN  EFI_PHYSICAL_ADDRESS  Base,
++  IN  UINTN                 Pages,
++  OUT BOOLEAN               *Shared
++  );
++
++#endif
+diff --git a/OvmfPkg/QemuRamfbDxe/QemuRamfbDxe.inf b/OvmfPkg/QemuRamfbDxe/QemuRamfbDxe.inf
+index e3890b8c2..6c426846e 100644
+--- a/OvmfPkg/QemuRamfbDxe/QemuRamfbDxe.inf
++++ b/OvmfPkg/QemuRamfbDxe/QemuRamfbDxe.inf
+@@ -19,12 +19,22 @@
+ 
+ [Sources]
+   QemuRamfb.c
++  QemuRamfb.h
++
++[Sources.X64]
++  X64/ShareFramebuffer.c
++
++[Sources.AARCH64]
++  AArch64/ShareFramebuffer.c
+ 
+ [Packages]
+   MdePkg/MdePkg.dec
+   MdeModulePkg/MdeModulePkg.dec
+   OvmfPkg/OvmfPkg.dec
+ 
++[Packages.AARCH64]
++  UefiCpuPkg/UefiCpuPkg.dec
++
+ [LibraryClasses]
+   BaseLib
+   BaseMemoryLib
+@@ -36,6 +46,15 @@
+   UefiDriverEntryPoint
+   QemuFwCfgLib
+ 
++[LibraryClasses.X64]
++  MemEncryptSevLib
++  MemEncryptTdxLib
++
++[LibraryClasses.AARCH64]
++  ArmCcaLib
++  ArmCcaRsiLib
++  ArmMmuLib
++
+ [Protocols]
+   gEfiGraphicsOutputProtocolGuid                ## PRODUCES
+ 
+diff --git a/OvmfPkg/QemuRamfbDxe/X64/ShareFramebuffer.c b/OvmfPkg/QemuRamfbDxe/X64/ShareFramebuffer.c
+new file mode 100644
+index 000000000..1a4d79c8d
+--- /dev/null
++++ b/OvmfPkg/QemuRamfbDxe/X64/ShareFramebuffer.c
+@@ -0,0 +1,52 @@
++/** @file
++  Share the framebuffer of ramfb with the host in SEV, SEV-ES, and SEV-SNP guests
++  and in TDs.
++
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++
++  @par Specification Reference:
++  SEV-ES Guest-Hypervisor Communication Block Standardization, 56421 rev. 2.04,
++  section 4.1.6
++  Guest-Host Communication Interface (GHCI) for Intel TDX 1.5, 348552-007,
++  section 3.2
++
++**/
++
++#include <Library/MemEncryptSevLib.h>
++#include <Library/MemEncryptTdxLib.h>
++
++#include "../QemuRamfb.h"
++
++/**
++  Share the framebuffer with the host, if the guest's memory is private.
++
++  @param[in]  Base    Address of the framebuffer
++  @param[in]  Pages   Number of the framebuffer's pages
++  @param[out] Shared  TRUE if the framebuffer had to be shared, so that what it
++                      held is lost, FALSE if the host sees all of the memory
++
++  @retval EFI_SUCCESS  The host sees the framebuffer.
++  @retval others       The framebuffer could not be shared. Any part of it may be,
++                       so that its pages can neither be used nor freed.
++
++**/
++EFI_STATUS
++QemuRamfbShareFramebuffer (
++  IN  EFI_PHYSICAL_ADDRESS  Base,
++  IN  UINTN                 Pages,
++  OUT BOOLEAN               *Shared
++  )
++{
++  if (MemEncryptSevIsEnabled ()) {
++    *Shared = TRUE;
++    return MemEncryptSevClearPageEncMask (0, Base, Pages);
++  }
++
++  if (MemEncryptTdxIsEnabled ()) {
++    *Shared = TRUE;
++    return MemEncryptTdxSetPageSharedBit (0, Base, Pages);
++  }
++
++  *Shared = FALSE;
++  return EFI_SUCCESS;
++}
 diff --git a/OvmfPkg/RiscVVirt/RiscVVirtQemu.dsc b/OvmfPkg/RiscVVirt/RiscVVirtQemu.dsc
 index a217ca1e7..40d75b420 100644
 --- a/OvmfPkg/RiscVVirt/RiscVVirtQemu.dsc
@@ -1578,7 +1846,7 @@ index de652fb5c..cf20d234a 100644
 +  IN  UINT64                Attributes
 +  );
 diff --git a/UefiPayloadPkg/UefiPayloadPkg.dsc b/UefiPayloadPkg/UefiPayloadPkg.dsc
-index 1fbee9881..2fa1aa93d 100644
+index 1fbee9881..e21480155 100644
 --- a/UefiPayloadPkg/UefiPayloadPkg.dsc
 +++ b/UefiPayloadPkg/UefiPayloadPkg.dsc
 @@ -36,7 +36,7 @@
@@ -1590,7 +1858,16 @@ index 1fbee9881..2fa1aa93d 100644
    DEFINE BOOT_MANAGER_ESCAPE          = FALSE
    DEFINE ATA_ENABLE                   = TRUE
    DEFINE SD_ENABLE                    = TRUE
-@@ -889,8 +889,8 @@
+@@ -425,6 +425,8 @@
+   CpuPageTableLib|UefiCpuPkg/Library/CpuPageTableLib/CpuPageTableLib.inf
+ 
+ [LibraryClasses.AARCH64]
++  ArmCcaLib|MdeModulePkg/Library/ArmCcaLibNull/ArmCcaLibNull.inf
++  ArmCcaRsiLib|MdeModulePkg/Library/ArmCcaRsiLib/ArmCcaRsiLib.inf
+   ArmHvcLib|ArmPkg/Library/ArmHvcLib/ArmHvcLib.inf
+   ArmLib|MdePkg/Library/ArmLib/ArmBaseLib.inf
+   ArmMmuLib|UefiCpuPkg/Library/ArmMmuLib/ArmMmuBaseLib.inf
+@@ -889,8 +891,8 @@
    gEfiMdePkgTokenSpaceGuid.PcdPciExpressBaseSize|0xfffffff
    gEfiMdePkgTokenSpaceGuid.PcdPciIoTranslation|0x0
  
