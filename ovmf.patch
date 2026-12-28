@@ -2408,6 +2408,20 @@ index e20af2a5d..2e1813b64 100644
  !if $(TPM2_CONFIG_ENABLE) == TRUE
    INF SecurityPkg/Tcg/Tcg2Config/Tcg2ConfigDxe.inf
  !endif
+diff --git a/UefiCpuPkg/CpuDxe/CpuPageTable.c b/UefiCpuPkg/CpuDxe/CpuPageTable.c
+index 4171c247b..fb4485236 100644
+--- a/UefiCpuPkg/CpuDxe/CpuPageTable.c
++++ b/UefiCpuPkg/CpuDxe/CpuPageTable.c
+@@ -1664,6 +1664,9 @@ EfiGetMemoryAttributes (
+   // Make sure AddressEncMask is contained to smallest supported address field.
+   //
+   AddressEncMask = PcdGet64 (PcdPteMemoryEncryptionAddressOrMask) & PAGING_1G_ADDRESS_MASK_64;
++  if (AddressEncMask == 0) {
++    AddressEncMask = PcdGet64 (PcdTdxSharedBitMask) & PAGING_1G_ADDRESS_MASK_64;
++  }
+ 
+   GetCurrentPagingContext (&CurrentPagingContext);
+ 
 diff --git a/UefiCpuPkg/Library/ArmMmuLib/AArch64/ArmMmuLibCca.c b/UefiCpuPkg/Library/ArmMmuLib/AArch64/ArmMmuLibCca.c
 index ea1bca107..eb517f79d 100644
 --- a/UefiCpuPkg/Library/ArmMmuLib/AArch64/ArmMmuLibCca.c
