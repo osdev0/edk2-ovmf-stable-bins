@@ -1106,10 +1106,36 @@ index 9e89556b1..ad08c1628 100644
    PcdLib
    PlatformBmPrintScLib
 diff --git a/OvmfPkg/Library/PlatformInitLib/IntelTdx.c b/OvmfPkg/Library/PlatformInitLib/IntelTdx.c
-index 26d93169b..678cb4bf3 100644
+index 26d93169b..ca0aa4291 100644
 --- a/OvmfPkg/Library/PlatformInitLib/IntelTdx.c
 +++ b/OvmfPkg/Library/PlatformInitLib/IntelTdx.c
-@@ -92,6 +92,8 @@ TransferTdxHobList (
+@@ -21,6 +21,16 @@
+ #include <WorkArea.h>
+ #include <ConfidentialComputingGuestAttr.h>
+ 
++//
++// How memory can be cached, as PlatformAddMemoryBaseSizeHob() has it in all other
++// guests. The TD HOB does not say (Intel TDX Virtual Firmware Design Guide,
++// 344991-004, section 7.2.1).
++//
++#define TDX_MEMORY_CACHE_ATTRIBUTES  (EFI_RESOURCE_ATTRIBUTE_UNCACHEABLE |             \
++                                      EFI_RESOURCE_ATTRIBUTE_WRITE_COMBINEABLE |       \
++                                      EFI_RESOURCE_ATTRIBUTE_WRITE_THROUGH_CACHEABLE | \
++                                      EFI_RESOURCE_ATTRIBUTE_WRITE_BACK_CACHEABLE)
++
+ /**
+  * Build ResourceDescriptorHob for the unaccepted memory region.
+  * This memory region may be splitted into 2 parts because of lazy accept.
+@@ -43,7 +53,7 @@ BuildResourceDescriptorHobForUnacceptedMemory (
+   ASSERT (Hob->ResourceType == EFI_RESOURCE_MEMORY_UNACCEPTED);
+ 
+   ResourceType      = EFI_RESOURCE_MEMORY_UNACCEPTED;
+-  ResourceAttribute = Hob->ResourceAttribute;
++  ResourceAttribute = Hob->ResourceAttribute | TDX_MEMORY_CACHE_ATTRIBUTES;
+   PhysicalStart     = Hob->PhysicalStart;
+   ResourceLength    = Hob->ResourceLength;
+   PhysicalEnd       = PhysicalStart + ResourceLength;
+@@ -92,6 +102,8 @@ TransferTdxHobList (
    EFI_PEI_HOB_POINTERS         Hob;
    EFI_RESOURCE_TYPE            ResourceType;
    EFI_RESOURCE_ATTRIBUTE_TYPE  ResourceAttribute;
@@ -1118,7 +1144,17 @@ index 26d93169b..678cb4bf3 100644
    VOID                         *GuidedData;
  
    //
-@@ -116,6 +118,19 @@ TransferTdxHobList (
+@@ -104,6 +116,9 @@ TransferTdxHobList (
+       case EFI_HOB_TYPE_RESOURCE_DESCRIPTOR2:
+         ResourceType      = Hob.ResourceDescriptor2->ResourceType;
+         ResourceAttribute = Hob.ResourceDescriptor2->ResourceCapabilities;
++        if (ResourceType == EFI_RESOURCE_SYSTEM_MEMORY) {
++          ResourceAttribute |= TDX_MEMORY_CACHE_ATTRIBUTES;
++        }
+ 
+         if (ResourceType == EFI_RESOURCE_MEMORY_UNACCEPTED) {
+           BuildResourceDescriptorHobForUnacceptedMemory (Hob.ResourceDescriptor);
+@@ -116,6 +131,19 @@ TransferTdxHobList (
              );
          }
  
