@@ -3429,6 +3429,19 @@ index 89fba2fd1..78e140002 100644
    MapAttribute.Bits.Present   = 1;
    MapAttribute.Bits.ReadWrite = 1;
    MapMask.Uint64              = MAX_UINT64;
+diff --git a/OvmfPkg/Tcg/TdTcg2Dxe/TdTcg2Dxe.c b/OvmfPkg/Tcg/TdTcg2Dxe/TdTcg2Dxe.c
+index 1516fcb22..b4ae4e54f 100644
+--- a/OvmfPkg/Tcg/TdTcg2Dxe/TdTcg2Dxe.c
++++ b/OvmfPkg/Tcg/TdTcg2Dxe/TdTcg2Dxe.c
+@@ -1302,7 +1302,7 @@ SetupCcEventLog (
+   VendorInfoSize  = (UINT8 *)TempDigestSize;
+   *VendorInfoSize = 0;
+ 
+-  SpecIdEvent.PCRIndex  = 1; // PCRIndex 0 maps to MrIndex 1
++  SpecIdEvent.PCRIndex  = 0;
+   SpecIdEvent.EventType = EV_NO_ACTION;
+   ZeroMem (&SpecIdEvent.Digest, sizeof (SpecIdEvent.Digest));
+   SpecIdEvent.EventSize = (UINT32)GetTcgEfiSpecIdEventStructSize (TcgEfiSpecIdEventStruct);
 diff --git a/OvmfPkg/TdxDxe/TdxAcpiTable.c b/OvmfPkg/TdxDxe/TdxAcpiTable.c
 index 4f62d7d72..753dd5779 100644
 --- a/OvmfPkg/TdxDxe/TdxAcpiTable.c
